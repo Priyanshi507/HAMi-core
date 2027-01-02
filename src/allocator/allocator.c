@@ -1261,6 +1261,7 @@ static void graph_unlock(void) {
 }
 
 static size_t graph_charged[CUDA_DEVICE_MAX_COUNT];
+static uint64_t graph_charge_changes;
 static size_t graph_reserved[CUDA_DEVICE_MAX_COUNT];
 static int graph_submitted[CUDA_DEVICE_MAX_COUNT];
 static size_t graph_total[CUDA_DEVICE_MAX_COUNT];
@@ -1697,6 +1698,7 @@ static int graph_rebalance(int check) {
             release_device_memory(dev, have - want);
             graph_charged[dev] = want;
         }
+        graph_charge_changes += want != have;
     }
     return ret;
 }
@@ -3328,8 +3330,9 @@ static CUresult reserve_async_memory(CUdevice dev, CUmemoryPool pool, size_t siz
 }
 
 /* What the stream-ordered pools and the graph pool of dev hold (backing) and
- * what is charged for them (charged). -1 when they cannot be read. */
-int pool_memory_snapshot(CUdevice dev, int64_t *backing, int64_t *charged) {
+ * what is charged for them (charged). changes counts graph charge changes: a
+ * failed launch takes its own back. -1 when they cannot be read. */
+int pool_memory_snapshot(CUdevice dev, int64_t *backing, int64_t *charged, uint64_t *changes) {
     if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT ||
         CUDA_FIND_ENTRY(cuda_library_entry, cuMemPoolGetAttribute) == NULL ||
         CUDA_FIND_ENTRY(cuda_library_entry, cuDeviceGetGraphMemAttribute) == NULL) {
@@ -3347,6 +3350,7 @@ int pool_memory_snapshot(CUdevice dev, int64_t *backing, int64_t *charged) {
         }
     }
     owed = graph_charged[dev];
+    *changes = graph_charge_changes;
     graph_unlock();
     if (readable && graph_query_begin(&mode)) {
         /* A trim changes a charge and what its pool holds under it. */
@@ -4007,6 +4011,7 @@ typedef struct {
     cuuint64_t ctx_id;
     int every_context;      /* an eager load, split among the device's contexts */
     int64_t before;
+    int64_t outside;        /* before without pool memory, or POOLS_UNREAD */
     module_alloc_entry_t *record;
 } module_pending_t;
 static module_pending_t module_pending[CUDA_DEVICE_MAX_COUNT];
@@ -4611,7 +4616,8 @@ void module_context_placed(CUcontext ctx, cuuint64_t id, CUdevice dev, void *rec
 }
 
 void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcontext ctx,
-                        cuuint64_t ctx_id, int every_context, int64_t before, void *record) {
+                        cuuint64_t ctx_id, int every_context, int64_t before, int64_t outside,
+                        void *record) {
     if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
         free(record);
         return;
@@ -4622,21 +4628,29 @@ void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcon
     lock_module_list();
     module_alloc_entry_t *old = module_pending[dev].record;
     module_pending[dev] = (module_pending_t){1, handle, kernel, ctx, ctx_id, every_context,
-                                             before, (module_alloc_entry_t *)record};
+                                             before, outside, (module_alloc_entry_t *)record};
     pthread_mutex_unlock(&module_list_mutex);
     free(old);
 }
 
-size_t module_pending_resolve(CUdevice dev, int64_t now) {
+size_t module_pending_resolve(CUdevice dev, int64_t now, int64_t outside) {
     if (dev < 0 || dev >= CUDA_DEVICE_MAX_COUNT) {
         return 0;
     }
     lock_module_list();
     module_pending_t p = module_pending[dev];
-    memset(&module_pending[dev], 0, sizeof(module_pending[dev]));
+    if (p.before == INT64_MAX && outside == POOLS_UNREAD) {
+        p.active = 0;  /* waits for a sample that leaves out pool memory */
+    } else {
+        memset(&module_pending[dev], 0, sizeof(module_pending[dev]));
+    }
     pthread_mutex_unlock(&module_list_mutex);
     if (!p.active) {
         return 0;
+    }
+    if (p.outside != POOLS_UNREAD && outside != POOLS_UNREAD) {
+        p.before = p.outside;
+        now = outside;
     }
     size_t size = now > p.before ? (size_t)(now - p.before) : 0;
     if (size > 0 && p.every_context) {

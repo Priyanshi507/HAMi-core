@@ -254,7 +254,7 @@ void module_graph_quiesce_leave(void);
 /* Returns whether a launch was in the driver since the last call. */
 int module_graph_build(int on);
 void module_graph_load_open(int open);
-int pool_memory_snapshot(CUdevice dev, int64_t *backing, int64_t *charged);
+int pool_memory_snapshot(CUdevice dev, int64_t *backing, int64_t *charged, uint64_t *changes);
 void allocator_no_cancel_enter(void);
 void allocator_no_cancel_leave(void);
 
@@ -278,10 +278,13 @@ CUresult module_charge_library_resident(CUmodule handle, CUcontext ctx, cuuint64
                                         CUdevice dev, size_t size);
 void module_release_unloaded(CUmodule handle);
 /* A placement whose post-call sample failed, charged by the next sample on
- * its device; resolve returns what it charged (src/allocator/allocator.c). */
+ * its device; resolve returns what it charged (src/allocator/allocator.c).
+ * outside is before or now without pool memory, used when both have it. */
+#define POOLS_UNREAD INT64_MIN
 void module_pending_set(CUdevice dev, CUmodule handle, const void *kernel, CUcontext ctx,
-                        cuuint64_t ctx_id, int every_context, int64_t before, void *record);
-size_t module_pending_resolve(CUdevice dev, int64_t now);
+                        cuuint64_t ctx_id, int every_context, int64_t before, int64_t outside,
+                        void *record);
+size_t module_pending_resolve(CUdevice dev, int64_t now, int64_t outside);
 /* Whether the driver loads modules eagerly (src/cuda/event.c). */
 int module_eager_loading(void);
 typedef struct {
@@ -303,8 +306,8 @@ void module_kernel_mark_used(const void *kernel, CUcontext ctx);
 void module_kernel_mark_pending(const void *kernel, CUcontext ctx);
 void module_library_unloaded(const void *library);
 /* Around a graph instantiate or exec destroy: charge what the device holds
- * for executable graphs (src/cuda/event.c). */
-void graph_memory_begin(void);
+ * for executable graphs (src/cuda/event.c). exec is the one to destroy. */
+void graph_memory_begin(CUgraphExec exec);
 int graph_memory_end(CUresult res, CUgraphExec exec);
 /* Runs call; if it is the first use of a library kernel in the current
  * context, charges what the driver places for it (src/cuda/event.c). */

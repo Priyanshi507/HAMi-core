@@ -21,7 +21,10 @@
 
 cuda_entry_t cuda_library_entry[CUDA_ENTRY_END];
 /* Exec memory is sampled in event.c, which these tests don't link. */
-void graph_memory_begin(void) { module_graph_enter_whole_load(); }
+void graph_memory_begin(CUgraphExec exec) {
+    (void)exec;
+    module_graph_enter_whole_load();
+}
 int graph_memory_end(CUresult res, CUgraphExec exec) {
     (void)res; (void)exec;
     module_graph_leave();

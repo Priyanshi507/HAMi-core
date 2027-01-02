@@ -22,8 +22,9 @@ typedef struct {
     int graph_quiesced;
     int load_open;  /* pool calls in other threads may run during the load */
     int outside_pools;  /* before leaves pool memory out */
-    /* before + pools_offset is the baseline with pool memory in. */
+    /* before + pools_offset is the baseline with pool memory in, if known. */
     int64_t pools_offset;
+    int64_t outside;  /* the last baseline that left pool memory out, if any */
     /* Set for a kernel's first use: begin_module_load checks it again under
      * the lock and skips sampling if another thread already used it here. */
     const void *kernel;
@@ -37,11 +38,30 @@ typedef struct {
     /* For a first launch: heap growth charged when the context's heap limit
      * was set, which the driver had not backed before this launch. */
     size_t heap_unbacked;
+    size_t stack;  /* the stack limit before a graph build, 0 if unknown */
     uint64_t teardown_snapshot;
 } module_load_scope_t;
 
 /* The scope of a graph build or destroy (graph_memory_begin). */
 static __thread module_load_scope_t graph_scope;
+static __thread CUgraphExec graph_destroyed;  /* the graph a destroy is for */
+
+/* The context each executable graph was built in, under module_load_lock. The
+ * destroy of a graph that isn't here refunds the current one. */
+typedef struct graph_owner {
+    CUgraphExec exec;
+    CUcontext ctx;
+    cuuint64_t ctx_id;
+    CUdevice dev;
+    struct graph_owner *next;
+} graph_owner_t;
+static graph_owner_t *graph_owners;
+
+static graph_owner_t **graph_owner_find(CUgraphExec exec) {
+    graph_owner_t **o = &graph_owners;
+    while (*o != NULL && (*o)->exec != exec) o = &(*o)->next;
+    return o;
+}
 
 static void module_load_scope_cleanup(void *arg) {
     module_load_scope_t *scope = (module_load_scope_t *)arg;
@@ -107,19 +127,20 @@ static int sample_unaccounted_self_bytes(CUdevice dev, int64_t *out,
  * do not change it. Taken again if the pools moved or could not be read. */
 static int sample_outside_pools(CUdevice dev, int64_t *out, int64_t *offset,
                                 uint64_t *teardown_gen) {
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 10; i++) {
         int64_t held, owed, held_after, owed_after, raw;
-        if (pool_memory_snapshot(dev, &held, &owed) != 0) {
+        uint64_t changes, changes_after;
+        if (pool_memory_snapshot(dev, &held, &owed, &changes) != 0) {
             continue;
         }
         *offset = held - owed;
         if (sample_unaccounted_self_bytes(dev, &raw, teardown_gen) != 0) {
             return -1;
         }
-        if (pool_memory_snapshot(dev, &held_after, &owed_after) != 0) {
+        if (pool_memory_snapshot(dev, &held_after, &owed_after, &changes_after) != 0) {
             continue;
         }
-        if (held == held_after && owed == owed_after) {
+        if (held == held_after && owed == owed_after && changes == changes_after) {
             *out = raw - held + owed;
             return 0;
         }
@@ -147,6 +168,7 @@ static int sample_with_retry(CUdevice dev, int attempts, int64_t *out,
 static void begin_module_load(module_load_scope_t *scope, int attempts, int open_load) {
     /* module_load_lock protects the warning state across all cuModuleLoad* calls. */
     static int pre_load_failed[CUDA_DEVICE_MAX_COUNT];
+    static struct { int known; int64_t before; } last[CUDA_DEVICE_MAX_COUNT];
 
     const void *kernel = scope->kernel;
     int ctx_pushed = scope->ctx_pushed;
@@ -162,17 +184,26 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int open
     module_graph_build(scope == &graph_scope);
     module_graph_quiesce_enter();
     scope->graph_quiesced = 1;
-    if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetCurrent) != NULL &&
-        CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetDevice) != NULL &&
-        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, &scope->ctx) == CUDA_SUCCESS &&
-        scope->ctx != NULL &&
-        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, &scope->dev) == CUDA_SUCCESS) {
+    graph_owner_t *owner = NULL;
+    if (scope == &graph_scope && graph_destroyed != NULL) owner = *graph_owner_find(graph_destroyed);
+    if (owner != NULL) {
+        scope->ctx = owner->ctx;
+        scope->dev = owner->dev;
+    }
+    if (owner != NULL ||
+        (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetCurrent) != NULL &&
+         CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetDevice) != NULL &&
+         CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetCurrent, &scope->ctx) == CUDA_SUCCESS &&
+         scope->ctx != NULL &&
+         CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetDevice, &scope->dev) == CUDA_SUCCESS)) {
         if (scope->kernel != NULL &&
             !module_kernel_unused(scope->kernel, scope->ctx, &scope->library)) {
             scope->kernel_used = 1;
             return;
         }
-        scope->ctx_id = graph_context_id(scope->ctx);
+        scope->ctx_id = owner != NULL ? owner->ctx_id : graph_context_id(scope->ctx);
+        int valid_dev = scope->dev >= 0 && scope->dev < CUDA_DEVICE_MAX_COUNT;
+        scope->outside = valid_dev && last[scope->dev].known ? last[scope->dev].before : POOLS_UNREAD;
         int rc = open_load ? sample_outside_pools(scope->dev, &scope->before, &scope->pools_offset,
                                                   &scope->teardown_snapshot)
                            : SAMPLE_NO_POOLS;
@@ -180,21 +211,31 @@ static void begin_module_load(module_load_scope_t *scope, int attempts, int open
         if (rc == SAMPLE_NO_POOLS) {
             scope->pools_offset = 0;
             rc = sample_with_retry(scope->dev, attempts, &scope->before, &scope->teardown_snapshot);
-            /* This sample counts pool memory, which a launch may place. */
-            if (scope == &graph_scope && module_graph_build(1)) rc = -1;
+            /* This sample counts pool memory, which a launch may place. The
+             * last baseline that left it out takes its place. */
+            if (scope == &graph_scope && module_graph_build(1)) {
+                rc = -1;
+                scope->before = scope->outside;
+                scope->pools_offset = POOLS_UNREAD;
+                scope->sampled = open_load = scope->outside != POOLS_UNREAD;
+            }
         }
-        scope->sampled = rc == 0;
-        if (scope->sampled) {
+        if (rc == 0) {
+            scope->sampled = 1;
             /* An earlier placement on this device whose own sample failed is
              * charged first, and its bytes leave this baseline. */
-            scope->before -= (int64_t)module_pending_resolve(scope->dev, scope->before + scope->pools_offset);
+            scope->before -= (int64_t)module_pending_resolve(scope->dev, scope->before + scope->pools_offset,
+                                                             open_load ? scope->before : POOLS_UNREAD);
+            if (open_load) {
+                last[scope->dev].known = 1;
+                last[scope->dev].before = scope->outside = scope->before;
+            }
             if (scope->kernel != NULL &&
                 !module_kernel_unused(scope->kernel, scope->ctx, &scope->library)) {
                 scope->kernel_used = 1;
                 return;
             }
         }
-        int valid_dev = scope->dev >= 0 && scope->dev < CUDA_DEVICE_MAX_COUNT;
         if (!scope->sampled && (!valid_dev || !pre_load_failed[scope->dev])) {
             LOG_WARN("failed to sample pre-load GPU memory on dev=%d, skipping module accounting", scope->dev);
         }
@@ -291,13 +332,16 @@ static int sample_after_load(module_load_scope_t *scope, int64_t *after) {
     }
     if (rc == SAMPLE_NO_POOLS) {
         rc = sample_unaccounted_self_bytes(scope->dev, after, NULL);
+        /* This sample counts pool memory, which a launch may have placed. */
+        if ((scope == &graph_scope && module_graph_build(1)) || scope->pools_offset == POOLS_UNREAD) {
+            if (scope->outside_pools || scope->outside == POOLS_UNREAD) return SAMPLE_NO_POOLS;
+            /* The pools may be readable by now. */
+            scope->before = scope->outside;
+            scope->outside_pools = 1;
+            return sample_outside_pools(scope->dev, after, &scope->pools_offset, NULL);
+        }
         scope->before += scope->pools_offset;
         scope->pools_offset = scope->outside_pools = 0;
-        if (scope == &graph_scope && module_graph_build(1)) {
-            LOG_WARN("a launch ran beside a graph call on dev=%d, skipping its accounting", scope->dev);
-            *after = scope->before;
-            rc = 0;
-        }
     }
     return rc;
 }
@@ -344,7 +388,8 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
         void *record = scope->record != NULL ? scope->record : module_record_reserve();
         scope->record = NULL;
         module_pending_set(scope->dev, (CUmodule)handle, scope->kernel, scope->ctx,
-                           scope->ctx_id, 0, scope->before + scope->pools_offset + (int64_t)heap, record);
+                           scope->ctx_id, 0, scope->before + scope->pools_offset + (int64_t)heap,
+                           POOLS_UNREAD, record);
     }
     if (scope->kernel != NULL) {
         /* Marked under the load lock, so no other thread samples it too. */
@@ -389,14 +434,38 @@ static CUresult finish_code_load(module_load_scope_t *scope, void *handle, CUres
     return CUDA_SUCCESS;
 }
 
+static int restore_limit(CUlimit limit, int have_old, size_t old_value);
+static int64_t stack_growth_estimate(size_t from, size_t to);
+static _Atomic uint64_t stack_limit_gen;
+
+static size_t stack_limit(void) {
+    size_t stack = 0;
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuCtxGetLimit) != NULL) {
+        CUDA_OVERRIDE_CALL(cuda_library_entry, cuCtxGetLimit, &stack, CU_LIMIT_STACK_SIZE);
+    }
+    return stack;
+}
+
+/* An instantiate raises the stack if a kernel in the graph needs more. Put it
+ * back if the graph isn't kept, unless that could invalidate a capture. */
+static void graph_stack_restore(size_t old) {
+    if (old > 0 && stack_limit() > old && !graph_capture_in_progress() &&
+        restore_limit(CU_LIMIT_STACK_SIZE, 1, old)) {
+        atomic_fetch_add(&stack_limit_gen, 1);
+    }
+}
+
 /* An executable graph holds memory that no allocation reports, 336 MiB for
  * 50,000 nodes on a T4, and that driver keeps it after the destroy for the
  * next graph. So the context is charged for what an instantiate adds and gets
- * back only what a destroy frees; its teardown drops the rest. */
-void graph_memory_begin(void) {
+ * back only what a destroy frees, whichever context is current then; its
+ * teardown drops the rest. */
+void graph_memory_begin(CUgraphExec exec) {
     /* A cancel waits until the call is over, so the load lock is released. */
     allocator_no_cancel_enter();
+    graph_destroyed = exec;
     begin_module_load(&graph_scope, 1, 1);
+    if (exec == NULL) graph_scope.stack = stack_limit();
 }
 
 /* exec is the graph an instantiate made, NULL for a destroy. A graph past the
@@ -405,31 +474,55 @@ void graph_memory_begin(void) {
 int graph_memory_end(CUresult res, CUgraphExec exec) {
     module_load_scope_t *scope = &graph_scope;
     int refused = 0;
-    int64_t now = 0;
+    int64_t now = 0, stack = 0;
     if (res == CUDA_SUCCESS && scope->sampled) {
-        if (module_prepare_limit_entry(scope->ctx, scope->ctx_id, scope->dev) != 0 ||
-            sample_after_load(scope, &now) != 0) {
+        int rc = exec != NULL && module_prepare_limit_entry(scope->ctx, scope->ctx_id, scope->dev) != 0
+                     ? -1 : sample_after_load(scope, &now);
+        if (rc != 0) {
             LOG_WARN("failed to sample post-graph GPU memory on dev=%d", scope->dev);
             now = scope->before;
-            /* As for a module, the next sample on this device charges it. */
+            /* As for a module, the next sample on this device charges it: one
+             * that leaves out pool memory, unless the pools were never read. */
             if (exec != NULL) {
                 module_pending_set(scope->dev, NULL, NULL, scope->ctx, scope->ctx_id, 0,
-                                   now + scope->pools_offset, NULL);
+                                   rc == SAMPLE_NO_POOLS || scope->outside != POOLS_UNREAD
+                                       ? INT64_MAX : now + scope->pools_offset, scope->outside, NULL);
             }
         }
         if (exec != NULL && now > scope->before) {
-            module_adjust_graph_reserve(scope->ctx, scope->ctx_id, scope->dev, now - scope->before);
+            /* A raised stack is charged as for a launch, so lowering it refunds it. */
+            if (scope->stack > 0) stack = stack_growth_estimate(scope->stack, stack_limit());
+            if (stack > now - scope->before) stack = now - scope->before;
+            module_adjust_limit_reserve(scope->ctx, scope->ctx_id, scope->dev, stack, 1);
+            module_adjust_graph_reserve(scope->ctx, scope->ctx_id, scope->dev, now - scope->before - stack);
             now = scope->before;
             if (oom_check(scope->dev, 0)) {
                 refused = 1;
                 CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecDestroy, exec);
                 graph_exec_destroyed(exec);
                 exec = NULL;
+                graph_stack_restore(scope->stack);
                 if (sample_after_load(scope, &now) != 0) now = scope->before;
             }
         }
         if (exec == NULL && now < scope->before) {
-            module_adjust_graph_reserve(scope->ctx, scope->ctx_id, scope->dev, now - scope->before);
+            if (stack > scope->before - now) stack = scope->before - now;
+            module_adjust_limit_reserve(scope->ctx, scope->ctx_id, scope->dev, -stack, 0);
+            module_adjust_graph_reserve(scope->ctx, scope->ctx_id, scope->dev, now - scope->before + stack);
+        }
+    }
+    if (res != CUDA_SUCCESS) graph_stack_restore(scope->stack);
+    if (graph_destroyed != NULL && res == CUDA_SUCCESS) {
+        graph_owner_t **gone = graph_owner_find(graph_destroyed);
+        graph_owner_t *owner = *gone;
+        if (owner != NULL) *gone = owner->next;
+        free(owner);
+    } else if (exec != NULL && scope->ctx != NULL) {
+        /* A handle can come back after its graph went with its context. */
+        graph_owner_t **own = graph_owner_find(exec);
+        if (*own == NULL) *own = calloc(1, sizeof(**own));
+        if (*own != NULL) {
+            **own = (graph_owner_t){exec, scope->ctx, scope->ctx_id, scope->dev, (*own)->next};
         }
     }
     module_load_scope_cleanup(scope);
@@ -873,7 +966,7 @@ static CUresult finish_eager_load(eager_load_t *e, CUlibrary lib) {
             if (e->sampled[j] && !measured[j]) {
                 /* The next sample on that device charges it. */
                 module_pending_set(e->ctx[j].dev, (CUmodule)lib, NULL, e->ctx[j].ctx,
-                                   e->ctx[j].id, 1, e->before[j], NULL);
+                                   e->ctx[j].id, 1, e->before[j], POOLS_UNREAD, NULL);
             }
         }
     }
@@ -909,7 +1002,7 @@ static CUresult load_library_eager(CUlibrary *library, CUresult (*call)(void *),
     for (size_t i = 0; i < e.n; i++) {
         e.sampled[i] = sample_unaccounted_self_bytes(e.ctx[i].dev, &e.before[i], NULL) == 0;
         if (e.sampled[i]) {
-            e.before[i] -= (int64_t)module_pending_resolve(e.ctx[i].dev, e.before[i]);
+            e.before[i] -= (int64_t)module_pending_resolve(e.ctx[i].dev, e.before[i], POOLS_UNREAD);
         } else {
             LOG_WARN("failed to sample pre-load GPU memory on dev=%d, skipping its library accounting",
                      e.ctx[i].dev);

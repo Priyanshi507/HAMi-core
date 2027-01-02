@@ -993,6 +993,8 @@ static CUresult stub_graph_add_node(CUgraphNode *node, CUgraph graph,
 
 /* What an executable graph holds after cuGraphInstantiate. */
 static uint64_t exec_bytes, exec_live_bytes, exec_kept_bytes;
+static CUresult instantiate_result;
+static void fake_graph_grows_stack(void);
 static int exec_keep;  /* the driver keeps exec memory after destroy, as on a T4 */
 static int instantiate_park, instantiate_parked;
 
@@ -1016,7 +1018,8 @@ static CUresult stub_graph_instantiate(CUgraphExec *exec, CUgraph graph,
     exec_kept_bytes -= reused;
     fake_nvml_used += exec_bytes - reused;
     exec_live_bytes += exec_bytes;
-    return CUDA_SUCCESS;
+    fake_graph_grows_stack();
+    return instantiate_result;
 }
 
 static CUresult stub_graph_get_nodes(CUgraph graph, CUgraphNode *nodes,
@@ -1034,14 +1037,17 @@ static CUresult stub_thread_exchange_capture_mode(CUstreamCaptureMode *mode) {
     return CUDA_SUCCESS;
 }
 
-/* The graph pool reads fail from this one on (1-based, 0 for never). */
+/* The graph pool reads fail from this one on (1-based, 0 for never, -n for
+ * the first n). */
 static int graph_pool_reads, graph_pool_fail_from;
 
 static CUresult stub_device_get_graph_mem_attr(CUdevice dev,
                                                CUgraphMem_attribute attr,
                                                void *value) {
     (void)dev;
-    if (++graph_pool_reads >= graph_pool_fail_from && graph_pool_fail_from > 0) {
+    graph_pool_reads++;
+    if (graph_pool_fail_from > 0 ? graph_pool_reads >= graph_pool_fail_from
+                                 : graph_pool_reads <= -graph_pool_fail_from) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     if (attr == CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT) {
@@ -1637,6 +1643,12 @@ static void fake_launch_grows_stack(CUfunction f, CUcontext ctx) {
         fake_nvml_used += (need - *stack) * 1024;
         *stack = need;
     }
+}
+
+/* An instantiate raises the stack for the graph's kernel, as the driver does. */
+static CUfunction graph_kernel;
+static void fake_graph_grows_stack(void) {
+    fake_launch_grows_stack(graph_kernel, current_ctx);
 }
 
 /* The device malloc heap, which the fake driver (like the real one) backs
@@ -5057,7 +5069,11 @@ static int test_graph_exec_memory(void) {
         /* CUDA 11 programs reach the driver through cuGraphInstantiate_v2. */
         REQUIRE(cuGraphInstantiate_v2(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
         REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 336 * MIB);
+        /* The context that built the graph is refunded, not the current one. */
+        current_ctx = (CUcontext)(uintptr_t)0x200;
         REQUIRE(cuGraphExecDestroy(exec) == CUDA_SUCCESS);
+        current_ctx = (CUcontext)(uintptr_t)0x100;
+        REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + (keep ? 336 * MIB : 0));
     }
     fake_nvml_used -= exec_kept_bytes;
     exec_kept_bytes = 0;
@@ -5085,19 +5101,48 @@ static int test_graph_exec_memory(void) {
     current_ctx = (CUcontext)(uintptr_t)0x100;
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base);
 
-    /* A build never waits for a launch: with no pool reads it isn't charged. */
+    /* The stack a graph's kernel makes the driver raise is charged too, and
+     * given back when the program lowers it. */
+    cuda_library_entry[CUDA_OVERRIDE_ENUM(cuDeviceGetAttribute)].fn_ptr =
+        (void *)stub_device_get_attribute;
+    fake_stack_limit = 1024;
+    graph_kernel = (CUfunction)(uintptr_t)0xB16;
+    set_fake_local(graph_kernel, 64 * 1024);
+    exec_bytes = 2 * MIB;
+    REQUIRE(cuGraphInstantiate(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 65 * MIB);
+    REQUIRE(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 1024) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 2 * MIB);
+    /* A build the driver fails gets the old limit back. */
+    exec_bytes = 0;
+    instantiate_result = CUDA_ERROR_INVALID_VALUE;
+    REQUIRE(cuGraphInstantiate(&exec, graph, NULL, NULL, 0) == CUDA_ERROR_INVALID_VALUE);
+    REQUIRE(fake_stack_limit == 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 2 * MIB);
+    instantiate_result = CUDA_SUCCESS;
+    graph_kernel = NULL;
+    base = get_gpu_memory_usage(TEST_DEV);
+    exec_bytes = 64 * MIB;
+
+    /* A build never waits for a launch. If the pools can't be read before it,
+     * the last baseline is used; if they can't after it, the next reading
+     * charges it. */
     REQUIRE(pthread_create(&th, NULL, launch_in_flight, NULL) == 0);
     REQUIRE(pthread_join(th, NULL) == 0);
     REQUIRE(cuGraphInstantiate(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 64 * MIB);
-    for (int from = 1; from <= 3; from += 2) {  /* before the build, after it */
+    for (int after = 0; after < 2; after++) {
+        fake_graph_reserved += 32 * MIB;  /* that launch's own memory */
+        fake_nvml_used += 32 * MIB;
         graph_pool_reads = 0;
-        graph_pool_fail_from = from;
+        graph_pool_fail_from = after ? 3 : -10;
         REQUIRE(cuGraphInstantiate(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
+        REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 128 * MIB);
     }
     graph_pool_fail_from = 0;
-    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 64 * MIB);
     exec_bytes = 0;
+    REQUIRE(cuGraphInstantiate(&exec, graph, NULL, NULL, 0) == CUDA_SUCCESS);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == base + 192 * MIB);
     return 0;
 }
 
@@ -5123,6 +5168,15 @@ static int test_graph_exec_over_limit(void) {
             CUDA_ERROR_OUT_OF_MEMORY);
     graph_pool_fail_from = 0;
     REQUIRE(get_gpu_memory_usage(TEST_DEV) == 800 * MIB);
+    /* A stack the graph raised is put back. */
+    fake_stack_limit = 1024;
+    graph_kernel = (CUfunction)(uintptr_t)0xB16;
+    set_fake_local(graph_kernel, 64 * 1024);
+    REQUIRE(cuGraphInstantiate(&exec, (CUgraph)(uintptr_t)0x9100, NULL, NULL, 0) ==
+            CUDA_ERROR_OUT_OF_MEMORY);
+    REQUIRE(fake_stack_limit == 1024);
+    REQUIRE(get_gpu_memory_usage(TEST_DEV) == 800 * MIB);
+    graph_kernel = NULL;
     /* One that keeps it charges it, and a retry builds in the kept memory. */
     exec_keep = 1;
     REQUIRE(cuGraphInstantiate(&exec, (CUgraph)(uintptr_t)0x9100, NULL, NULL, 0) ==
